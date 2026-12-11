@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 - 2026-12-11
+
+## What's Changed
+* Bump swift-crypto and BigInt dependencies by @nedithgar in https://github.com/nedithgar/SwiftKeyGen/pull/27
+
+
+**Full Changelog**: https://github.com/nedithgar/SwiftKeyGen/compare/v0.1.12...v0.2.0
+
 ## 0.1.12 - 2026-09-05
 
 ## What's Changed
