@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26]
+        os: [ubuntu-24.04, macos-26, xcode-27]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -135,12 +135,15 @@ jobs:
       - name: Package Artifact
         id: package
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          ARTIFACT_PLATFORM: ${{ matrix.os == 'xcode-27' && 'macOS-xcode-27' || runner.os }}
         run: |
           mkdir -p dist
           BIN_PATH=".build/release/swiftkeygen"
           cp "$BIN_PATH" "dist/"
           cp LICENSE dist/ || true
-          ARCHIVE_NAME="swiftkeygen-${{ needs.preflight.outputs.version }}-${{ runner.os }}.tar.gz"
+          ARCHIVE_NAME="swiftkeygen-${RELEASE_VERSION}-${ARTIFACT_PLATFORM}.tar.gz"
           tar -czf "$ARCHIVE_NAME" -C dist .
           # Generate SHA256 checksum (portable)
           if command -v shasum >/dev/null 2>&1; then
