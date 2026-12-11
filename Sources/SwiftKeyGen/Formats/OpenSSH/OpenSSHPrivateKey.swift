@@ -350,13 +350,14 @@ public struct OpenSSHPrivateKey {
         var encodedData = encoded.encode()
         encodedData.append(finalData)
         
-        // Base64 encode and wrap in PEM markers
-        let base64Data = encodedData.base64EncodedData(options: [.lineLength64Characters, .endLineWithLineFeed])
+        // Wrap the Base64 text explicitly to avoid a trailing NUL from
+        // Foundation's line-wrapped Data encoder on Swift 6.2 Linux.
+        let base64 = encodedData.base64EncodedString(wrappedAt: 64)
         
         var result = Data()
         result.append(Data(MARK_BEGIN.utf8))
         result.append(Data("\n".utf8))
-        result.append(base64Data)
+        result.append(contentsOf: base64.utf8)
         result.append(Data("\n".utf8))
         result.append(Data(MARK_END.utf8))
         result.append(Data("\n".utf8))
