@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 - 2026-12-31
+
+## What's Changed
+* Enhance RSA and Blowfish implementations with optimizations by @nedithgar in https://github.com/nedithgar/SwiftKeyGen/pull/28
+
+
+**Full Changelog**: https://github.com/nedithgar/SwiftKeyGen/compare/v0.2.0...v0.3.0
+
 ## 0.2.0 - 2026-12-11
 
 ## What's Changed
