@@ -127,7 +127,9 @@ Open `Package.swift` directly in Xcode when needed. Do not rely on `swift packag
 
 ### Performance Considerations
 - **Memory**: Avoid unnecessary key material copies; pass references (`Data` is a value type with copy-on-write—leverage that). Zero sensitive buffers promptly if you introduce temporary storage (follow existing patterns before adding new wipes).
-- **Big Numbers**: For large RSA support, rely on existing `BigInt` usage. Do not re‑implement big integer arithmetic.
+- **Big Numbers**: Use `BigInt`’s `BigUInt` for RSA key components, conversions, and general-purpose arithmetic. Do not implement a separate big-integer library.
+  - The portable RSA backend may use word-level multiplication and reduction inside [`RSAMontgomery`](Sources/SwiftKeyGen/Cryptography/Primitives/RSA/RSAMontgomery.swift) for modular exponentiation. Keep intermediate residues the width of the modulus and use `BigUInt` for inputs and outputs.
+  - When changing this arithmetic, compare results against `BigUInt.power(_:modulus:)` at word boundaries and retain the known-answer tests in [`RSAMontgomeryUnitTests`](Tests/SwiftKeyGenTests/Cryptography/Primitives/RSA/RSAMontgomeryUnitTests.swift).
 - **Value Containers**: Prefer Swift 6.2 value containers (`InlineArray`, `Span`) over heap-backed `[T]` or raw pointer slices when capacity is fixed or when only a transient, read‑only view is needed. This reduces allocations and improves cache locality while keeping memory safety.
 - **`InlineArray` vs `Data`**: Use `InlineArray<Fixed, UInt8>` for fixed cryptographic blocks (e.g., bcrypt blocks, digest buffers). Convert to `Data` only at API boundaries via existing extensions (`toData()`).
 - **Hot Paths**: Favor tight loops without heap traffic; check existing cipher/KDF implementations for style before adding similar code.
