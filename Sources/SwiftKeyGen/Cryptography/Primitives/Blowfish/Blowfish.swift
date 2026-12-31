@@ -321,6 +321,15 @@ struct BlowfishContext {
     
     /// Expand state with salt and key
     mutating func expandSaltAndKey(salt: Span<UInt8>, key: Span<UInt8>) {
+        // Swift 6.2 ties each mutable span to its enclosing inout access.
+        // Borrow the stored properties separately so neither span borrows all of self.
+        Self.expand(salt: salt, key: key, pArray: &pArray, sBoxes: &sBoxes)
+    }
+
+    private static func expand(
+        salt: Span<UInt8>, key: Span<UInt8>,
+        pArray: inout InlineArray<18, UInt32>, sBoxes: inout InlineArray<1024, UInt32>
+    ) {
         // Borrow both tables once. Each block reads the previous block's updates.
         var keys = pArray.mutableSpan
         var boxes = sBoxes.mutableSpan
