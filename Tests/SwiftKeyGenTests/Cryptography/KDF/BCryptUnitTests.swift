@@ -190,20 +190,22 @@ struct BCryptUnitTests {
             #expect(uniqueCount > 16)
         }
 
-        @Test("Deterministic & non-trivial output (OpenSSH style vector sanity)")
-        func vectorSanity() throws {
-            // NOTE: This is a sanity check rather than a strict vector comparison.
-            // For true vector validation, inject canonical reference outputs.
-            let length = 32
+        // OpenBSD regress/lib/libutil/bcrypt_pbkdf/bcrypt_pbkdf_test.c
+        // The 64-byte case also checks interleaving across two bcrypt blocks.
+        @Test("Matches OpenBSD bcrypt_pbkdf vectors", arguments: [
+            (4, "5bbf0cc293587f1c3635555c27796598d47e579071bf427e9d8fbe842aba34d9"),
+            (8, "e1367ec5151a33faac4cc1c144cd23fa15d5548493ecc99b9b5d9c0d3b27bec7"
+                + "6227ea66088b849b20ab7aa478010246e74bba51723fefa9f9474d6508845e8d")
+        ])
+        func openBSDVectors(rounds: Int, expectedHex: String) throws {
+            let expected = try #require(Data(hexString: expectedHex))
             let derived = try derive(
                 password: Fixture.defaultPassword,
-                salt: Fixture.eightByteSalt,
-                length: length,
-                rounds: 16
+                salt: Data("salt".utf8),
+                length: expected.count,
+                rounds: rounds
             )
-            #expect(derived.count == length)
-            #expect(!derived.allSatisfy { $0 == 0 })
-            #expect(Set(derived).count > length / 4) // >25% uniqueness
+            #expect(derived == expected)
         }
     }
 
