@@ -1,0 +1,8 @@
+// For application tests that collect coverage of the app and its tests.
+#include "OptimizedCryptoDebug.xcconfig"
+
+// Avoid incrementing profiling counters on every word of RSA arithmetic.
+// Use the included configuration directly to collect coverage of these libraries.
+SWIFTKEYGEN_COVERAGE_SwiftKeyGen = NO
+SWIFTKEYGEN_COVERAGE_BigInt = NO
+CLANG_COVERAGE_MAPPING[config=Debug] = $(SWIFTKEYGEN_COVERAGE_$(PRODUCT_MODULE_NAME):default=$(inherited))

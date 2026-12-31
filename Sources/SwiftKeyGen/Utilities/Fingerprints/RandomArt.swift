@@ -180,19 +180,13 @@ public struct RandomArt {
     }
     
     private static func keySize(for key: any SSHKey) -> Int {
-        switch key.keyType {
-        case .ed25519:
-            return 256
-        case .rsa:
-            return 2048 // Default, would need to extract from key
-        case .ecdsa256:
-            return 256
-        case .ecdsa384:
-            return 384
-        case .ecdsa521:
-            return 521
+        switch key {
+        case let rsaKey as RSAKey:
+            return rsaKey.privateKey.bitSize
+        case let publicKey as RSAPublicKey:
+            return publicKey.bitSize
         default:
-            return 0
+            return key.keyType == .rsa ? 0 : key.keyType.defaultBits
         }
     }
 }

@@ -1,7 +1,5 @@
 import Foundation
 import Crypto
-import _CryptoExtras
-import BigInt
 
 extension PEMParser {
     
@@ -101,11 +99,12 @@ extension PEMParser {
     private static func parseUnencryptedRSAPrivateKey(_ pemString: String) throws -> RSAKey {
         // Extract base64 content between PEM markers
         guard let base64Content = pemString.pemBody(type: "RSA PRIVATE KEY"),
-              let derData = Data(base64Encoded: base64Content) else {
+              var derData = Data(base64Encoded: base64Content) else {
             throw SSHKeyError.invalidKeyData
         }
+        defer { derData.resetBytes(in: derData.indices) }
         // Parse PKCS#1 format
-        return try parseRSAPrivateKeyFromDER(derData)
+        return try RSAKey(privateKey: Insecure.RSA.PrivateKey(pkcs1DERRepresentation: derData))
     }
     
     /// Parse encrypted RSA private key
@@ -163,105 +162,15 @@ extension PEMParser {
         }
         
         // Decrypt
-        let decryptedData = try PEMEncryption.decrypt(
+        var decryptedData = try PEMEncryption.decrypt(
             data: encryptedData,
             passphrase: passphrase,
             cipher: cipher,
             iv: iv
         )
+        defer { decryptedData.resetBytes(in: decryptedData.indices) }
         
         // Parse decrypted DER data
-        return try parseRSAPrivateKeyFromDER(decryptedData)
+        return try RSAKey(privateKey: Insecure.RSA.PrivateKey(pkcs1DERRepresentation: decryptedData))
     }
-    
-    /// Parse RSA private key from DER data (PKCS#1 format)
-    private static func parseRSAPrivateKeyFromDER(_ derData: Data) throws -> RSAKey {
-        var parser = ASN1Parser(data: derData)
-        
-        // Parse the outer SEQUENCE
-        guard let _ = try parser.parseSequence() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Reset parser to parse inside the sequence
-        parser = ASN1Parser(data: derData)
-        
-        // Skip sequence tag and length
-        guard derData.count > 0 && derData[0] == 0x30 else {
-            throw SSHKeyError.invalidKeyData
-        }
-        parser.offset += 1
-        _ = try parser.parseLength()
-        
-        // Parse version (should be 0)
-        guard let _ = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse modulus (n)
-        guard let modulusData = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse public exponent (e)
-        guard let publicExponentData = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse private exponent (d)
-        guard let privateExponentData = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse prime1 (p)
-        guard let prime1Data = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse prime2 (q)
-        guard let prime2Data = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse exponent1 (dP = d mod (p-1))
-        guard let exponent1Data = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse exponent2 (dQ = d mod (q-1))
-        guard let exponent2Data = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Parse coefficient (qInv = q^-1 mod p)
-        guard let coefficientData = try parser.parseInteger() else {
-            throw SSHKeyError.invalidKeyData
-        }
-        
-        // Convert to BigUInt
-        let n = BigUInt(modulusData)
-        let e = BigUInt(publicExponentData)
-        let d = BigUInt(privateExponentData)
-        let p = BigUInt(prime1Data)
-        let q = BigUInt(prime2Data)
-        let dP = BigUInt(exponent1Data)
-        let dQ = BigUInt(exponent2Data)
-        let qInv = BigUInt(coefficientData)
-        
-        // Create RSA private key using the stored CRT values
-        let privateKey = Insecure.RSA.PrivateKey(
-            n: n,
-            e: e,
-            d: d,
-            p: p,
-            q: q,
-            dP: dP,
-            dQ: dQ,
-            qInv: qInv
-        )
-        
-        return RSAKey(privateKey: privateKey)
-    }
-    
-    
 }

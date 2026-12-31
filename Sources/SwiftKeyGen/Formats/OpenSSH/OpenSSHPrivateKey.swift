@@ -588,7 +588,10 @@ public struct OpenSSHPrivateKey {
             
             var kdfDecoder = SSHDecoder(data: kdfData)
             salt = try kdfDecoder.decodeData()
-            rounds = Int(try kdfDecoder.decodeUInt32())
+            guard let count = Int(exactly: try kdfDecoder.decodeUInt32()) else {
+                throw SSHKeyError.invalidFormat
+            }
+            rounds = count
         }
         
         // Read number of keys (should be 1)
@@ -598,7 +601,7 @@ public struct OpenSSHPrivateKey {
         }
         
         // Read public key
-        _ = try decoder.decodeData() // publicKeyData
+        let publicKeyData = try decoder.decodeData()
         
         // Read encrypted private key data length
         let encryptedLength = try decoder.decodeUInt32()
@@ -610,12 +613,11 @@ public struct OpenSSHPrivateKey {
             throw SSHKeyError.unsupportedCipher(cipherName)
         }
         let authLen = cipherInfo.authLen
-        let totalEncryptedLen = Int(encryptedLength) + authLen
-        guard decoder.remaining >= totalEncryptedLen else {
+        guard let length = Int(exactly: encryptedLength), length <= decoder.remaining - authLen else {
             throw SSHKeyError.invalidFormat
         }
         // Read ciphertext (+ tag if present)
-        let encryptedData = try decoder.decodeBytes(count: totalEncryptedLen)
+        let encryptedData = try decoder.decodeBytes(count: length + authLen)
         
         // Decrypt if necessary
         let decryptedData: Data
@@ -662,6 +664,7 @@ public struct OpenSSHPrivateKey {
             parsedKey = try parseEd25519PrivateKey(decoder: &privateDecoder)
         case "ssh-rsa":
             parsedKey = try parseRSAPrivateKey(decoder: &privateDecoder)
+            guard parsedKey.publicKeyData() == publicKeyData else { throw SSHKeyError.invalidKeyData }
         case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
             parsedKey = try parseECDSAPrivateKey(decoder: &privateDecoder, keyType: keyType)
         default:
@@ -712,58 +715,20 @@ public struct OpenSSHPrivateKey {
     }
     
     private static func parseRSAPrivateKey(decoder: inout SSHDecoder) throws -> RSAKey {
-        // Based on OpenSSH's ssh-rsa.c ssh_rsa_deserialize_private:
-        // Format: n, e, d, iqmp, p, q, comment
-        
-        // Read modulus (n)
-        let nData = try decoder.decodeBigInt()
-        guard !nData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
+        // Read the signed mpint bytes before any leading sign byte is removed.
+        func readComponent() throws -> BigUInt {
+            try Insecure.RSA.PrivateKey.decodeComponent(decoder.decodeData())
         }
-        let n = BigUInt(nData)
-        
-        // Read public exponent (e)
-        let eData = try decoder.decodeBigInt()
-        guard !eData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
-        }
-        let e = BigUInt(eData)
-        
-        // Read private exponent (d)
-        let dData = try decoder.decodeBigInt()
-        guard !dData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
-        }
-        let d = BigUInt(dData)
-        
-        // Read inverse of q mod p (iqmp) - note: OpenSSH stores this before p and q
-        let iqmpData = try decoder.decodeBigInt()
-        guard !iqmpData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
-        }
-        _ = BigUInt(iqmpData) // Read but not currently used in RSA key reconstruction
-        
-        // Read prime p
-        let pData = try decoder.decodeBigInt()
-        guard !pData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
-        }
-        let p = BigUInt(pData)
-        
-        // Read prime q
-        let qData = try decoder.decodeBigInt()
-        guard !qData.isEmpty else {
-            throw SSHKeyError.invalidKeyData
-        }
-        let q = BigUInt(qData)
-        
-        // Read comment
+        let n = try readComponent()
+        let e = try readComponent()
+        let d = try readComponent()
+        let coefficient = try readComponent() // OpenSSH stores iqmp before the two primes.
+        let p = try readComponent()
+        let q = try readComponent()
         let comment = try decoder.decodeString()
-        
-        // Create the private key
-        let privateKey = Insecure.RSA.PrivateKey(n: n, e: e, d: d, p: p, q: q)
-        
-        // Create and return the RSAKey
+        let privateKey = try Insecure.RSA.PrivateKey(
+            validatingModulus: n, publicExponent: e, privateExponent: d, p: p, q: q, coefficient: coefficient
+        )
         return RSAKey(privateKey: privateKey, comment: comment.isEmpty ? nil : comment)
     }
     

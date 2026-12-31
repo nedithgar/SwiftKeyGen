@@ -1,80 +1,67 @@
 import Foundation
 import BigInt
 import Crypto
+import Dispatch
+import Synchronization
 
-// MARK: - Insecure RSA Implementation
+/// The operations used by SSH. The caller validates generation sizes and
+/// normalizes SSH signatures before handing them to either implementation.
+protocol RSABackend {
+    static func generatePrivateKey(bitSize: Int) throws -> Insecure.RSA.PrivateKey
+    static func sign(
+        _ message: Data, with privateKey: Insecure.RSA.PrivateKey, hashAlgorithm: Insecure.RSA.HashAlgorithm
+    ) throws -> Data
+    static func verify(
+        _ signature: Data, for message: Data, with publicKey: Insecure.RSA.PublicKey,
+        hashAlgorithm: Insecure.RSA.HashAlgorithm
+    ) -> Bool
+}
 
 extension Insecure {
-    /// Namespace that provides an (intentionally) insecure / minimal RSA implementation.
+    /// RSA key components and operations for SSH interoperability.
     ///
-    /// This type exists for:
-    ///  - Format / interoperability tests (e.g. ASN.1 / DER parsing, OpenSSH conversion)
-    ///  - Educational inspection of the raw mathematics behind higher‑level APIs
-    ///  - Fallback / legacy behaviors where a fully hardened implementation is not required
+    /// Apple platforms use Security.framework for generation, signing, and
+    /// verification of 512–8192-bit keys. The SSH generator requires at least
+    /// 1024 bits. Larger keys and platforms without Security use Swift.
     ///
-    /// It is **NOT** a complete, constant‑time, side‑channel resistant implementation and
-    /// must not be used for production security boundaries. Prefer the hardened key types
-    /// exposed elsewhere in the library (e.g. `RSAKey`) for real cryptographic operations.
-    ///
-    /// - Warning: This module purposefully omits a variety of mitigations (blinding, padding
-    ///   oracle protections, strict ASN.1 validation hardening, fault attack countermeasures).
-    ///   Do not expose these primitives directly to untrusted inputs outside of controlled tests.
+    /// - Warning: Private components are accessible in memory. The experimental
+    ///   Swift implementation uses variable-time BigInt operations. It blinds
+    ///   signatures and decryption and checks the result with the public key.
+    ///   Raw operations bypass these protections.
     public enum RSA {
+        static let maximumKeySize = 16_384
+
+        /// Select once, before the operation. A native error or invalid signature
+        /// must never cause a second attempt with a different implementation.
+        static func backend(for bitSize: Int) -> any RSABackend.Type {
+            #if canImport(Security)
+            if AppleRSA.supportedBitSizes.contains(bitSize) { return AppleRSA.self }
+            #endif
+            return Portable.self
+        }
         
         // MARK: - Key Generation
         
         /// Generates a new RSA key pair.
         ///
-        /// Prime generation uses a probabilistic Miller–Rabin test; keys are retried until
-        /// the modulus reaches the requested bit length and the modular inverse for `e`
-        /// exists. Uses public exponent 65537.
+        /// Uses public exponent 65537. Errors from Security.framework propagate
+        /// without retrying generation in Swift.
         ///
-        /// - Parameter bitSize: Desired bit size of the RSA modulus (must be ≥ 512 and a multiple of 8). Defaults to 2048.
+        /// - Parameter bitSize: Desired modulus size in bits (512–16384, multiple of 8). Defaults to 2048.
         /// - Returns: A tuple containing the newly created `PrivateKey` and matching `PublicKey`.
         /// - Throws: `SSHKeyError.invalidKeySize` when the supplied size is unsupported, or
-        ///   `SSHKeyError.generationFailed` if a valid key could not be produced after repeated attempts.
+        ///   `SSHKeyError.generationFailed` if a valid key could not be produced.
         /// - Important: This function is for testing / compatibility only and does not attempt to
         ///   enforce modern minimum sizes or policies. Callers are responsible for validating strength.
         public static func generateKeyPair(bitSize: Int = 2048) throws -> (privateKey: PrivateKey, publicKey: PublicKey) {
             guard bitSize >= 512 && bitSize % 8 == 0 else {
                 throw SSHKeyError.invalidKeySize(bitSize, "RSA key size must be at least 512 bits and a multiple of 8")
             }
-            
-            // Public exponent (fixed)
-            let e = BigUInt(65537)
-
-            // Generate primes separately ensuring gcd(e, p-1) == 1 before moving on.
-            let halfBits = bitSize / 2
-            let p = try generatePrime(bitSize: halfBits, ensureCoprimeWith: e)
-            var q: BigUInt
-            repeat {
-                q = try generatePrime(bitSize: halfBits, ensureCoprimeWith: e)
-            } while q == p // extremely unlikely, but guard uniqueness
-
-            // With top two bits forced for at least one prime the modulus will have full bitSize.
-            let n = p * q
-            // Sanity: guarantee we achieved requested size (should always hold with top-two-bit technique)
-            if n.bitWidth < bitSize {
-                // Fallback: regenerate q once (very rare) then recompute
-                q = try generatePrime(bitSize: halfBits, ensureCoprimeWith: e)
-                let n2 = p * q
-                guard n2.bitWidth >= bitSize else {
-                    throw SSHKeyError.generationFailed("Failed to reach target bit size for modulus")
-                }
-                return try finalizeKey(e: e, p: p, q: q, n: n2)
+            guard bitSize <= maximumKeySize else {
+                throw SSHKeyError.invalidKeySize(bitSize, "RSA key size must not exceed \(maximumKeySize) bits")
             }
-            return try finalizeKey(e: e, p: p, q: q, n: n)
-        }
-        
-        /// Finalize key components computing d and constructing key types.
-        private static func finalizeKey(e: BigUInt, p: BigUInt, q: BigUInt, n: BigUInt) throws -> (privateKey: PrivateKey, publicKey: PublicKey) {
-            let phi = (p - 1) * (q - 1)
-            guard let d = modularInverse(e, phi) else {
-                throw SSHKeyError.generationFailed("Could not invert e modulo phi(n)")
-            }
-            let publicKey = PublicKey(n: n, e: e)
-            let privateKey = PrivateKey(n: n, e: e, d: d, p: p, q: q)
-            return (privateKey, publicKey)
+            let privateKey = try backend(for: bitSize).generatePrivateKey(bitSize: bitSize)
+            return (privateKey, privateKey.publicKey)
         }
         
         // MARK: - Key Types
@@ -83,11 +70,19 @@ extension Insecure {
         ///
         /// Encapsulates the modulus `n` and public exponent `e`. Utility accessors are provided
         /// for serialization and size queries.
-        public struct PublicKey {
+        public struct PublicKey: Sendable {
             /// The RSA modulus (n).
             public let n: BigUInt  // modulus
             /// The public exponent (e). Commonly 65537.
             public let e: BigUInt  // public exponent
+
+            private let cachedContext: RSAMontgomery.PublicContext?
+
+            /// Raw operations also work on keys normally handled by Security.
+            /// Only prepare their Swift arithmetic when explicitly requested.
+            fileprivate var context: RSAMontgomery.PublicContext? {
+                cachedContext ?? RSAMontgomery.PublicContext(modulus: n, exponent: e)
+            }
             
             /// Creates a new public key from raw big integer components.
             /// - Parameters:
@@ -96,6 +91,8 @@ extension Insecure {
             public init(n: BigUInt, e: BigUInt) {
                 self.n = n
                 self.e = e
+                self.cachedContext = RSA.backend(for: n.bitWidth) == Portable.self
+                    ? RSAMontgomery.PublicContext(modulus: n, exponent: e) : nil
             }
             
             /// Initializes a public key from serialized big‑endian data blobs.
@@ -105,8 +102,7 @@ extension Insecure {
             ///   - exponent: Big‑endian representation of the exponent.
             /// - Throws: Never directly, but kept `throws` to align with potential future validation additions.
             public init(modulus: Data, exponent: Data) throws {
-                self.n = BigUInt(modulus)
-                self.e = BigUInt(exponent)
+                self.init(n: BigUInt(modulus), e: BigUInt(exponent))
             }
             
             /// The modulus serialized as big‑endian bytes.
@@ -129,11 +125,13 @@ extension Insecure {
         ///
         /// All key constituents (`p`, `q`, `d`, CRT pre‑computations) are exposed for
         /// interoperability and testing. Treat these values as sensitive material.
-        public struct PrivateKey {
+        public struct PrivateKey: Sendable {
+            /// The corresponding public key, including its reusable public parameters.
+            public let publicKey: PublicKey
             /// Modulus shared with the public key.
-            public let n: BigUInt   // modulus
+            public var n: BigUInt { publicKey.n }
             /// Public exponent.
-            public let e: BigUInt   // public exponent
+            public var e: BigUInt { publicKey.e }
             /// Private exponent (d).
             public let d: BigUInt   // private exponent
             /// First prime factor (p).
@@ -157,16 +155,10 @@ extension Insecure {
             ///   - p: First prime.
             ///   - q: Second prime.
             public init(n: BigUInt, e: BigUInt, d: BigUInt, p: BigUInt, q: BigUInt) {
-                self.n = n
-                self.e = e
-                self.d = d
-                self.p = p
-                self.q = q
-                
-                // Calculate CRT values
-                self.dP = d % (p - 1)
-                self.dQ = d % (q - 1)
-                self.qInv = modularInverse(q, p) ?? BigUInt(0)
+                self.init(
+                    n: n, e: e, d: d, p: p, q: q,
+                    dP: d % (p - 1), dQ: d % (q - 1), qInv: q.inverse(p) ?? 0
+                )
             }
             
             /// Creates a private key with pre‑computed CRT fields (used when importing existing keys).
@@ -180,8 +172,7 @@ extension Insecure {
             ///   - dQ: d (mod q−1).
             ///   - qInv: q⁻¹ (mod p).
             public init(n: BigUInt, e: BigUInt, d: BigUInt, p: BigUInt, q: BigUInt, dP: BigUInt, dQ: BigUInt, qInv: BigUInt) {
-                self.n = n
-                self.e = e
+                self.publicKey = PublicKey(n: n, e: e)
                 self.d = d
                 self.p = p
                 self.q = q
@@ -189,10 +180,37 @@ extension Insecure {
                 self.dQ = dQ
                 self.qInv = qInv
             }
-            
-            /// Extracts the corresponding public key.
-            public var publicKey: PublicKey {
-                return PublicKey(n: n, e: e)
+
+            /// Both DER INTEGER and SSH mpint encode a positive RSA component
+            /// with exactly one sign byte when its high bit is set.
+            static func decodeComponent(_ encoded: consuming Data) throws -> BigUInt {
+                var bytes = encoded
+                defer { bytes.resetBytes(in: bytes.indices) }
+                guard let first = bytes.first, first < 0x80,
+                      first != 0 || (bytes.dropFirst().first ?? 0) >= 0x80,
+                      bytes.count <= RSA.maximumKeySize / 8 + (first == 0 ? 1 : 0) else {
+                    throw SSHKeyError.invalidKeyData
+                }
+                return BigUInt(bytes)
+            }
+
+            /// Check the two-prime relationships from RFC 8017 §3.2 before
+            /// accepting imported components. Primality testing belongs to generation.
+            init(
+                validatingModulus n: BigUInt, publicExponent e: BigUInt, privateExponent d: BigUInt,
+                p: BigUInt, q: BigUInt, coefficient qInv: BigUInt
+            ) throws {
+                guard p > 2, q > 2, p != q, p[bitAt: 0], q[bitAt: 0],
+                      e > 1, e < n, e[bitAt: 0], d > 0, d < n,
+                      qInv > 0, qInv < p, p * q == n, (q * qInv) % p == 1 else {
+                    throw SSHKeyError.invalidKeyData
+                }
+                let dP = d % (p - 1)
+                let dQ = d % (q - 1)
+                guard (e * dP) % (p - 1) == 1, (e * dQ) % (q - 1) == 1 else {
+                    throw SSHKeyError.invalidKeyData
+                }
+                self.init(n: n, e: e, d: d, p: p, q: q, dP: dP, dQ: dQ, qInv: qInv)
             }
             
             /// Effective RSA modulus size in bits.
@@ -225,7 +243,7 @@ extension Insecure {
             
             // Convert to BigUInt and encrypt: c = m^e mod n
             let m = BigUInt(paddedMessage)
-            let c = m.power(publicKey.e, modulus: publicKey.n)
+            let c = rawEncrypt(m, with: publicKey)
             
             // Convert back to Data with proper size
             return c.serialize().leftPadded(to: keyByteSize)
@@ -250,11 +268,11 @@ extension Insecure {
             let c = BigUInt(ciphertext)
             
             // Decrypt using CRT optimization: m = c^d mod n
-            let m = decryptWithCRT(c, privateKey: privateKey)
+            let m = try privateOperation(c, with: privateKey)
             
             // Convert to Data and remove padding
             let paddedMessage = m.serialize().leftPadded(to: keyByteSize)
-            return try pkcs1v15Unpad(paddedMessage, forEncryption: true)
+            return try unpadCiphertext(paddedMessage)
         }
         
         // MARK: - Signing/Verification
@@ -268,36 +286,9 @@ extension Insecure {
         ///   - privateKey: RSA private key.
         ///   - hashAlgorithm: Hash function (default `.sha256`).
         /// - Returns: Raw signature bytes whose length equals the key modulus length in bytes.
-        /// - Throws: `SSHKeyError.invalidKeyData` if padding fails (extremely unlikely under normal sizes).
-        /// - Important: PKCS#1 v1.5 signatures are vulnerable to certain subtle attacks if verification
-        ///   is non‑strict. Verification here is intentionally narrow but not fully hardened.
+        /// - Throws: `SSHKeyError.invalidKeyData` if encoding or the private operation fails.
         public static func sign(_ message: Data, with privateKey: PrivateKey, hashAlgorithm: HashAlgorithm = .sha256) throws -> Data {
-            let keyByteSize = (privateKey.bitSize + 7) / 8
-            
-            // Calculate hash based on algorithm
-            let hash: Data
-            switch hashAlgorithm {
-            case .sha1:
-                hash = message.sha1DataInsecure()
-            case .sha256:
-                hash = message.sha256Data()
-            case .sha384:
-                hash = message.sha384Data()
-            case .sha512:
-                hash = message.sha512Data()
-            }
-            
-            // Create DigestInfo structure
-            let digestInfo = createDigestInfo(hash: hash, algorithm: hashAlgorithm)
-            
-            // Apply PKCS#1 v1.5 padding for signing
-            let paddedMessage = try pkcs1v15Pad(digestInfo, keyByteSize: keyByteSize, forEncryption: false)
-            
-            // Sign: s = m^d mod n
-            let m = BigUInt(paddedMessage)
-            let s = decryptWithCRT(m, privateKey: privateKey)
-            
-            return s.serialize().leftPadded(to: keyByteSize)
+            try backend(for: privateKey.bitSize).sign(message, with: privateKey, hashAlgorithm: hashAlgorithm)
         }
         
         /// Convenience overload that signs using SHA‑256.
@@ -326,46 +317,14 @@ extension Insecure {
         public static func verify(_ signature: Data, for message: Data, with publicKey: PublicKey, hashAlgorithm: HashAlgorithm = .sha256) throws -> Bool {
             let keyByteSize = (publicKey.bitSize + 7) / 8
             
-            // Handle signature padding like OpenSSH does
-            let paddedSignature: Data
-            if signature.count > keyByteSize {
-                return false
-            } else if signature.count < keyByteSize {
-                // Pad with zeros at the beginning (left pad)
-                paddedSignature = Data(repeating: 0, count: keyByteSize - signature.count) + signature
-            } else {
-                paddedSignature = signature
-            }
-            
-            // Calculate expected hash based on algorithm
-            let expectedHash: Data
-            switch hashAlgorithm {
-            case .sha1:
-                expectedHash = message.sha1DataInsecure()
-            case .sha256:
-                expectedHash = message.sha256Data()
-            case .sha384:
-                expectedHash = message.sha384Data()
-            case .sha512:
-                expectedHash = message.sha512Data()
-            }
-            
-            // Verify: m = s^e mod n
-            let s = BigUInt(paddedSignature)
-            let m = s.power(publicKey.e, modulus: publicKey.n)
-            
-            // Convert to Data and unpad
-            let paddedMessage = m.serialize().leftPadded(to: keyByteSize)
-            guard let digestInfo = try? pkcs1v15Unpad(paddedMessage, forEncryption: false) else {
-                return false
-            }
-            
-            // Extract hash from DigestInfo and compare
-            guard let extractedHash = extractHashFromDigestInfo(digestInfo, algorithm: hashAlgorithm) else {
-                return false
-            }
-            
-            return extractedHash == expectedHash
+            // OpenSSH permits omission of leading zero bytes. SecKey requires
+            // the full modulus width, so normalize before dispatch.
+            guard !signature.isEmpty, signature.count <= keyByteSize,
+                  publicKey.n[bitAt: 0], publicKey.e > 1, publicKey.e[bitAt: 0],
+                  publicKey.e < publicKey.n else { return false }
+            return backend(for: publicKey.bitSize).verify(
+                signature.leftPadded(to: keyByteSize), for: message, with: publicKey, hashAlgorithm: hashAlgorithm
+            )
         }
         
         /// Convenience overload that verifies a signature assuming SHA‑256 was used.
@@ -389,6 +348,9 @@ extension Insecure {
         /// - Returns: Ciphertext integer.
         /// - Important: No padding is applied. Callers must supply a properly encoded representative.
         public static func rawEncrypt(_ message: BigUInt, with publicKey: PublicKey) -> BigUInt {
+            if message < publicKey.n, let context = publicKey.context {
+                return context.power(message)
+            }
             return message.power(publicKey.e, modulus: publicKey.n)
         }
         
@@ -400,7 +362,7 @@ extension Insecure {
         /// - Returns: Decrypted integer representative.
         /// - Warning: No padding removal or validation is performed.
         public static func rawDecrypt(_ ciphertext: BigUInt, with privateKey: PrivateKey) -> BigUInt {
-            return decryptWithCRT(ciphertext, privateKey: privateKey)
+            applyCRT(ciphertext, with: privateKey, blindingFactor: nil).value
         }
         
         // MARK: - PEM/DER Parsing
@@ -537,171 +499,103 @@ extension Insecure {
             }
         }
         
-        // MARK: - Helper Functions
-        
-        /// Small prime list for trial division sieve (first primes up to < 1000, excluding 2).
-        /// Using UInt16 keeps them compact; this significantly cuts Miller–Rabin invocations.
-        private static let smallPrimes: [UInt16] = [
-            3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,
-            101,103,107,109,113,127,131,137,139,149,151,157,163,167,173,179,181,191,193,197,199,
-            211,223,227,229,233,239,241,251,257,263,269,271,277,281,283,293,307,311,313,317,331,
-            337,347,349,353,359,367,373,379,383,389,397,401,409,419,421,431,433,439,443,449,457,
-            461,463,467,479,487,491,499,503,509,521,523,541,547,557,563,569,571,577,587,593,599,
-            601,607,613,617,619,631,641,643,647,653,659,661,673,677,683,691,701,709,719,727,733,
-            739,743,751,757,761,769,773,787,797,809,811,821,823,827,829,839,853,857,859,863,877,
-            881,883,887,907,911,919,929,937,941,947,953,967,971,977,983,991,997
-        ]
+        // MARK: - Portable RSA
 
-        /// Recommended Miller–Rabin rounds based on bit size (probability of composite slipping past is negligible).
-        private static func recommendedMillerRabinRounds(bitWidth: Int) -> Int {
-            switch bitWidth {
-            case 0..<256: return 12
-            case 256..<512: return 10
-            case 512..<1024: return 8
-            case 1024..<2048: return 7
-            default: return 6 // 2048 bits and above
-            }
-        }
-
-        /// Quick trial division against small primes (excluding 2, we ensure oddness earlier).
-        private static func passesSmallPrimeSieve(_ n: BigUInt) -> Bool {
-            for p in smallPrimes {
-                let prime = BigUInt(p)
-                if n == prime { return true }
-                if n % prime == 0 { return false }
-            }
-            return true
-        }
-
-        /// Generate a prime number with specified bit size; ensures top two bits are set so the
-        /// eventual modulus achieves the target bit length when both primes share this property.
-        private static func generatePrime(bitSize: Int, ensureCoprimeWith e: BigUInt? = nil) throws -> BigUInt {
-            precondition(bitSize >= 16, "Prime size too small")
-            let byteCount = bitSize / 8
-            let rounds = recommendedMillerRabinRounds(bitWidth: bitSize)
-            let maxAttempts = 25_000
-            var attempts = 0
-            while attempts < maxAttempts {
-                attempts += 1
-                var randomBytes = try Data.generateSecureRandomBytes(count: byteCount)
-                // Set top two bits to guarantee candidate bit size and later modulus size.
-                randomBytes[0] |= 0xC0
-                // Force odd
-                randomBytes[randomBytes.count - 1] |= 0x01
-                let candidate = BigUInt(randomBytes)
-                // Bit width sanity
-                guard candidate.bitWidth == bitSize else { continue }
-                // Small prime sieve
-                guard passesSmallPrimeSieve(candidate) else { continue }
-                // Optional coprime check (Euler totient compatibility with public exponent)
-                if let e = e, gcd(e, candidate - 1) != 1 { continue }
-                // Miller–Rabin probabilistic test
-                if isProbablePrime(candidate, rounds: rounds) { return candidate }
-            }
-            return generateFallbackPrime(bitSize: bitSize)
-        }
-        
-        /// Generate a fallback prime when random generation fails
-        private static func generateFallbackPrime(bitSize: Int) -> BigUInt {
-            // Start with 2^(bitSize-1) + 1 and search for next prime
-            var candidate = BigUInt(1) << (bitSize - 1)
-            candidate |= 1  // Make odd
-            
-            // Use a conservative higher round count for deterministic fallback search.
-            while !isProbablePrime(candidate, rounds: recommendedMillerRabinRounds(bitWidth: bitSize) + 2) {
-                candidate += 2
-            }
-            
-            return candidate
-        }
-        
-        /// Miller-Rabin primality test (probabilistic)
-        private static func isProbablePrime(_ n: BigUInt, rounds: Int) -> Bool {
-            if n <= 1 { return false }
-            if n <= 3 { return true }
-            if n % 2 == 0 { return false }
-            
-            // Write n-1 as 2^r * d
-            var d = n - 1
-            var r = 0
-            while d % 2 == 0 {
-                d /= 2
-                r += 1
-            }
-            
-            // Witness loop
-            for _ in 0..<rounds {
-                // Random base in [2, n-2]
-                let a = BigUInt.randomInteger(lessThan: n - 3) + 2
-                var x = a.power(d, modulus: n)
-                
-                if x == 1 || x == n - 1 {
-                    continue
+        /// The Swift implementation is also exercised directly in interoperability
+        /// tests on platforms where the default backend is Security.framework.
+        enum Portable: RSABackend {
+            static func generatePrivateKey(bitSize: Int) throws -> PrivateKey {
+                let e = RSAPrimeGenerator.publicExponent
+                let (p, q) = try RSAPrimeGenerator(bitSize: bitSize / 2).generatePair()
+                let n = p * q
+                let pMinusOne = p - 1
+                let qMinusOne = q - 1
+                let lambda = (pMinusOne / pMinusOne.greatestCommonDivisor(with: qMinusOne)) * qMinusOne
+                guard n.bitWidth == bitSize, let d = e.inverse(lambda), d.bitWidth > bitSize / 2,
+                      let coefficient = q.inverse(p) else {
+                    throw SSHKeyError.generationFailed("Invalid RSA key components")
                 }
-                
-                var continueWitnessLoop = false
-                for _ in 0..<r - 1 {
-                    x = (x * x) % n
-                    if x == n - 1 {
-                        continueWitnessLoop = true
-                        break
-                    }
+                return PrivateKey(
+                    n: n, e: e, d: d, p: p, q: q,
+                    dP: d % pMinusOne, dQ: d % qMinusOne, qInv: coefficient
+                )
+            }
+
+            static func sign(
+                _ message: Data, with privateKey: PrivateKey, hashAlgorithm: HashAlgorithm
+            ) throws -> Data {
+                let keyByteSize = (privateKey.bitSize + 7) / 8
+                let encoded = try signatureRepresentative(message, algorithm: hashAlgorithm, byteCount: keyByteSize)
+                let signature = try privateOperation(encoded, with: privateKey)
+                return signature.serialize().leftPadded(to: keyByteSize)
+            }
+
+            static func verify(
+                _ signature: Data, for message: Data, with publicKey: PublicKey, hashAlgorithm: HashAlgorithm
+            ) -> Bool {
+                let value = BigUInt(signature)
+                guard value < publicKey.n,
+                      let expected = try? signatureRepresentative(
+                        message, algorithm: hashAlgorithm, byteCount: (publicKey.bitSize + 7) / 8
+                      ) else { return false }
+                return rawEncrypt(value, with: publicKey) == expected
+            }
+
+            /// EMSA-PKCS1-v1_5 encoding shared by signing and strict verification.
+            private static func signatureRepresentative(
+                _ message: Data, algorithm: HashAlgorithm, byteCount: Int
+            ) throws -> BigUInt {
+                let hash = switch algorithm {
+                case .sha1: message.sha1DataInsecure()
+                case .sha256: message.sha256Data()
+                case .sha384: message.sha384Data()
+                case .sha512: message.sha512Data()
                 }
-                
-                if !continueWitnessLoop {
-                    return false
+                let block = try pkcs1v15Pad(algorithm.oid + hash, keyByteSize: byteCount, forEncryption: false)
+                return BigUInt(block)
+            }
+        }
+
+        /// Use a fresh random blinding factor for every signature or decryption.
+        /// Check the recombined result before exposing it to the caller.
+        private static func privateOperation(_ input: BigUInt, with key: PrivateKey) throws -> BigUInt {
+            guard key.n > 3, input < key.n, key.p > 1, key.q > 1,
+                  key.p[bitAt: 0], key.q[bitAt: 0], key.e > 1, key.e[bitAt: 0] else {
+                throw SSHKeyError.invalidKeyData
+            }
+            let factor = BigUInt.randomInteger(lessThan: key.n - 3) + 2
+            let blinded = (input * rawEncrypt(factor, with: key.publicKey)) % key.n
+            let operation = applyCRT(blinded, with: key, blindingFactor: factor)
+            guard let inverse = operation.inverse else { throw SSHKeyError.invalidKeyData }
+            let result = (operation.value * inverse) % key.n
+            guard rawEncrypt(result, with: key.publicKey) == input else { throw SSHKeyError.invalidKeyData }
+            return result
+        }
+
+        /// The two exponentiations and the inverse of the blinding factor are
+        /// independent. Each worker owns its scratch space and publishes once.
+        private static func applyCRT(
+            _ input: BigUInt, with key: PrivateKey, blindingFactor: BigUInt?
+        ) -> (value: BigUInt, inverse: BigUInt?) {
+            let parts = Mutex<(BigUInt, BigUInt, BigUInt?)>((0, 0, nil))
+            DispatchQueue.concurrentPerform(iterations: blindingFactor == nil ? 2 : 3) { index in
+                switch index {
+                case 0:
+                    let a = RSAMontgomery.power(input, exponent: key.dP, modulus: key.p)
+                    parts.withLock { $0.0 = a }
+                case 1:
+                    let b = RSAMontgomery.power(input, exponent: key.dQ, modulus: key.q)
+                    parts.withLock { $0.1 = b }
+                default:
+                    let inverse = blindingFactor?.inverse(key.n)
+                    parts.withLock { $0.2 = inverse }
                 }
             }
-            
-            return true
-        }
-
-        /// Euclidean greatest common divisor (BigUInt).
-        private static func gcd(_ a: BigUInt, _ b: BigUInt) -> BigUInt {
-            var x = a
-            var y = b
-            while y != 0 { (x, y) = (y, x % y) }
-            return x
-        }
-        
-        /// Calculate modular inverse using Extended Euclidean Algorithm
-        private static func modularInverse(_ a: BigUInt, _ m: BigUInt) -> BigUInt? {
-            // Extended Euclidean Algorithm on integers
-            // Finds t such that a*t ≡ 1 (mod m), if gcd(a, m) == 1
-            if m == 1 { return 0 }
-
-            var r = BigInt(m)
-            var newR = BigInt(a % m)
-            var t = BigInt(0)
-            var newT = BigInt(1)
-
-            while newR != 0 {
-                let q = r / newR
-                (r, newR) = (newR, r - q * newR)
-                (t, newT) = (newT, t - q * newT)
-            }
-
-            // If gcd(a, m) != 1, inverse doesn't exist
-            if r != 1 { return nil }
-
-            if t < 0 { t += BigInt(m) }
-            return BigUInt(t)
-        }
-        
-        /// Decrypt using Chinese Remainder Theorem optimization
-        private static func decryptWithCRT(_ c: BigUInt, privateKey: PrivateKey) -> BigUInt {
-            // m1 = c^dP mod p
-            let m1 = c.power(privateKey.dP, modulus: privateKey.p)
-            
-            // m2 = c^dQ mod q
-            let m2 = c.power(privateKey.dQ, modulus: privateKey.q)
-            
-            // h = qInv * (m1 - m2) mod p
-            let diff = m1 >= m2 ? m1 - m2 : privateKey.p - (m2 - m1)
-            let h = (privateKey.qInv * diff) % privateKey.p
-            
-            // m = m2 + h * q
-            return m2 + h * privateKey.q
+            let (a, b, inverse) = parts.withLock { $0 }
+            // Imported keys may have p < q, so first reduce b modulo p.
+            let difference = a + key.p - (b % key.p)
+            let h = (key.qInv * difference) % key.p
+            return (b + h * key.q, inverse)
         }
         
         // MARK: - Padding
@@ -724,11 +618,9 @@ extension Insecure {
             if forEncryption {
                 // Random non-zero padding for encryption
                 var padding = try Data.generateSecureRandomBytes(count: paddingLength)
-                // Ensure no zero bytes
-                for i in 0..<padding.count {
-                    if padding[i] == 0 {
-                        padding[i] = 1
-                    }
+                // Resample zeros so every permitted padding byte is equally likely.
+                for index in padding.indices where padding[index] == 0 {
+                    padding[index] = UInt8.random(in: 1...255)
                 }
                 padded.append(padding)
             } else {
@@ -743,7 +635,7 @@ extension Insecure {
         }
         
         /// Remove PKCS#1 v1.5 padding
-        private static func pkcs1v15Unpad(_ padded: Data, forEncryption: Bool) throws -> Data {
+        private static func unpadCiphertext(_ padded: Data) throws -> Data {
             guard padded.count >= 11 else {
                 throw SSHKeyError.invalidKeyData
             }
@@ -752,8 +644,7 @@ extension Insecure {
                 throw SSHKeyError.invalidKeyData
             }
             
-            let expectedPaddingType: UInt8 = forEncryption ? 0x02 : 0x01
-            guard padded[1] == expectedPaddingType else {
+            guard padded[1] == 0x02 else {
                 throw SSHKeyError.invalidKeyData
             }
             
@@ -793,35 +684,6 @@ extension Insecure {
                     return Data([0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40])
                 }
             }
-            
-            var digestLength: Int {
-                switch self {
-                case .sha1: return 20
-                case .sha256: return 32
-                case .sha384: return 48
-                case .sha512: return 64
-                }
-            }
-        }
-        
-        /// Create DigestInfo structure
-        private static func createDigestInfo(hash: Data, algorithm: HashAlgorithm) -> Data {
-            var digestInfo = Data()
-            digestInfo.append(algorithm.oid)
-            digestInfo.append(hash)
-            return digestInfo
-        }
-        
-        /// Extract hash from DigestInfo structure
-        private static func extractHashFromDigestInfo(_ digestInfo: Data, algorithm: HashAlgorithm) -> Data? {
-            let oid = algorithm.oid
-            guard digestInfo.count == oid.count + algorithm.digestLength else {
-                return nil
-            }
-            guard digestInfo.prefix(oid.count) == oid else {
-                return nil
-            }
-            return digestInfo.suffix(algorithm.digestLength)
         }
     }
 }

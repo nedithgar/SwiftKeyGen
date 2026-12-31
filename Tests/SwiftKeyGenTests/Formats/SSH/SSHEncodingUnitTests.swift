@@ -73,6 +73,14 @@ struct SSHEncodingUnitTests {
         }
     }
 
+    @Test("SSH lengths outside the buffer are rejected before offset arithmetic")
+    func invalidByteCounts() throws {
+        var decoder = SSHDecoder(data: Data(repeating: 0xff, count: 4))
+        #expect(throws: SSHKeyError.invalidKeyData) { try decoder.decodeData() }
+        #expect(throws: SSHKeyError.invalidKeyData) { try decoder.decodeBytes(count: -1) }
+        #expect(throws: SSHKeyError.invalidKeyData) { try decoder.decodeBytes(count: Int.max) }
+    }
+
     // MARK: - decodeUInt32
 
     @Test("decodeUInt32 big-endian and offset advance")

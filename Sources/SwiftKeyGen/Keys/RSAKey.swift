@@ -3,8 +3,9 @@ import Crypto
 
 /// A concrete SSH private key representing an RSA key pair.
 ///
-/// `RSAKey` wraps the project’s RSA implementation (``Insecure/RSA``) and provides
-/// higher‑level conveniences aligned with OpenSSH tooling:
+/// On Apple platforms, RSA generation, signing, and verification use Security.framework
+/// for SSH key sizes through 8192 bits. Larger keys and other platforms use the
+/// portable implementation. The key remains exportable for OpenSSH interoperability.
 ///
 /// - Produces SSH wire‑format public key blobs (``publicKeyData()``)
 /// - Produces an OpenSSH `authorized_keys` style public key string (``publicKeyString()``)
@@ -163,25 +164,8 @@ public struct RSAKey: SSHKey {
     /// Create an SSH‑formatted signature for `data` using `algorithm`.
     /// - Parameter algorithm: One of `ssh-rsa`, `rsa-sha2-256`, or `rsa-sha2-512`.
     func signWithAlgorithm(data: Data, algorithm: String) throws -> Data {
-        // Sign the data based on algorithm
-        let signatureData: Data
-        
-        switch algorithm {
-        case "ssh-rsa":
-            // SHA1 signature for legacy compatibility
-            signatureData = try Insecure.RSA.sign(data, with: privateKey, hashAlgorithm: .sha1)
-            
-        case "rsa-sha2-256":
-            // SHA256 signature (recommended)
-            signatureData = try Insecure.RSA.sign(data, with: privateKey, hashAlgorithm: .sha256)
-            
-        case "rsa-sha2-512":
-            // SHA512 signature
-            signatureData = try Insecure.RSA.sign(data, with: privateKey, hashAlgorithm: .sha512)
-            
-        default:
-            throw SSHKeyError.unsupportedSignatureAlgorithm
-        }
+        let hash = try Insecure.RSA.HashAlgorithm(sshSignatureAlgorithm: algorithm)
+        let signatureData = try Insecure.RSA.sign(data, with: privateKey, hashAlgorithm: hash)
         
         // Encode in SSH format
         var encoder = SSHEncoder()
@@ -193,24 +177,7 @@ public struct RSAKey: SSHKey {
     
     /// Verify an SSH‑formatted signature for `data`.
     func verify(signature: Data, for data: Data) throws -> Bool {
-        // Parse SSH signature format
-        var decoder = SSHDecoder(data: signature)
-        let signatureType = try decoder.decodeString()
-        let signatureBlob = try decoder.decodeData()
-        
-        let publicKey = privateKey.publicKey
-        
-        // Verify based on signature type
-        switch signatureType {
-        case "ssh-rsa":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha1)
-        case "rsa-sha2-256":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha256)
-        case "rsa-sha2-512":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha512)
-        default:
-            throw SSHKeyError.unsupportedSignatureAlgorithm
-        }
+        try publicOnlyKey().verify(signature: signature, for: data)
     }
     
     // Helper property for compatibility with existing code
@@ -224,14 +191,23 @@ public struct RSAKey: SSHKey {
     }
 }
 
+extension Insecure.RSA.HashAlgorithm {
+    init(sshSignatureAlgorithm name: String) throws {
+        switch name {
+        case "ssh-rsa": self = .sha1 // Legacy SSH compatibility only.
+        case "rsa-sha2-256": self = .sha256
+        case "rsa-sha2-512": self = .sha512
+        default: throw SSHKeyError.unsupportedSignatureAlgorithm
+        }
+    }
+}
+
 /// Factory utilities for creating ``RSAKey`` instances with validated modulus sizes.
 ///
 /// Centralizes OpenSSH‑aligned bounds checking (minimum and maximum bit lengths,
 /// byte alignment) to ensure consistent key strength and compatibility.
 public struct RSAKeyGenerator: SSHKeyGenerator {
-    // Constants matching OpenSSH
-    private static let SSH_RSA_MINIMUM_MODULUS_SIZE = 1024
-    private static let OPENSSL_RSA_MAX_MODULUS_BITS = 16384
+    private static let minimumBitSize = 1024
     
     /// Generates a new RSA key pair.
     ///
@@ -244,17 +220,18 @@ public struct RSAKeyGenerator: SSHKeyGenerator {
     ///   - bits: Desired modulus length. If `nil`, defaults to ``KeyType/rsa``'s ``KeyType/defaultBits``.
     ///   - comment: Optional comment to embed in the resulting key’s public string.
     /// - Returns: A freshly generated ``RSAKey`` containing a secure random key pair.
-    /// - Throws: ``SSHKeyError/invalidKeySize(_:_:)`` when outside accepted bounds or not byte aligned.
+    /// - Throws: ``SSHKeyError/invalidKeySize(_:_:)`` for invalid sizes, or
+    ///   ``SSHKeyError/generationFailed(_:)`` if key generation fails.
     public static func generate(bits: Int? = nil, comment: String? = nil) throws -> RSAKey {
         let keySize = bits ?? KeyType.rsa.defaultBits
         
         // Validate key size according to OpenSSH standards
-        guard keySize >= SSH_RSA_MINIMUM_MODULUS_SIZE else {
-            throw SSHKeyError.invalidKeySize(keySize, "RSA key size must be at least \(SSH_RSA_MINIMUM_MODULUS_SIZE) bits")
+        guard keySize >= minimumBitSize else {
+            throw SSHKeyError.invalidKeySize(keySize, "RSA key size must be at least \(minimumBitSize) bits")
         }
         
-        guard keySize <= OPENSSL_RSA_MAX_MODULUS_BITS else {
-            throw SSHKeyError.invalidKeySize(keySize, "RSA key size must not exceed \(OPENSSL_RSA_MAX_MODULUS_BITS) bits")
+        guard keySize <= Insecure.RSA.maximumKeySize else {
+            throw SSHKeyError.invalidKeySize(keySize, "RSA key size must not exceed \(Insecure.RSA.maximumKeySize) bits")
         }
         
         // Ensure key size is a multiple of 8
@@ -262,7 +239,6 @@ public struct RSAKeyGenerator: SSHKeyGenerator {
             throw SSHKeyError.invalidKeySize(keySize, "RSA key size must be a multiple of 8")
         }
         
-        // Generate RSA key pair using our implementation
         let (privateKey, _) = try Insecure.RSA.generateKeyPair(bitSize: keySize)
         return RSAKey(privateKey: privateKey, comment: comment)
     }

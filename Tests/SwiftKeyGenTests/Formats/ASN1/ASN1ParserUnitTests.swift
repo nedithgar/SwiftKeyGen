@@ -72,6 +72,24 @@ struct ASN1ParserUnitTests {
         }
     }
 
+    @Test("DER requires definite, minimally encoded lengths that fit an offset", arguments: [
+        Data([0x80]), Data([0x81, 0x7f]), Data([0x82, 0x00, 0x80]),
+        Data([0x88, 0x7f]) + Data(repeating: 0xff, count: 7),
+        Data([0x89, 1]) + Data(repeating: 0, count: 8)
+    ])
+    func invalidDERLength(bytes: Data) {
+        var parser = ASN1Parser(data: bytes)
+        #expect(throws: SSHKeyError.invalidKeyData) { try parser.parseLength() }
+    }
+
+    @Test("DER offsets are relative to the supplied slice")
+    func slicedDER() throws {
+        let buffer = Data([0, 0, 0x02, 1, 42])
+        var parser = ASN1Parser(data: buffer.dropFirst(2))
+        #expect(try parser.parseInteger() == Data([42]))
+        #expect(!parser.hasMoreData)
+    }
+
     // MARK: - parseInteger
 
     @Test("parseInteger short form")
@@ -180,6 +198,12 @@ struct ASN1ParserUnitTests {
         #expect(throws: SSHKeyError.invalidKeyData) {
             _ = try parser.parseBitString()
         }
+    }
+
+    @Test("A BIT STRING must contain its unused-bit count")
+    func emptyBitString() {
+        var parser = ASN1Parser(data: Data([0x03, 0, 0x05, 0]))
+        #expect(throws: SSHKeyError.invalidKeyData) { try parser.parseBitString() }
     }
 
     // MARK: - parseNull

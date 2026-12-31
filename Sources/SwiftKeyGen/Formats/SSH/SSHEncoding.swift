@@ -71,16 +71,16 @@ struct SSHDecoder {
     }
     
     mutating func decodeData() throws -> Data {
-        let length = try decodeUInt32()
-        let len = Int(length)
-        let end = offset + len
-        guard end <= data.count else { throw SSHKeyError.invalidKeyData }
-        if len == 0 { return Data() }
+        guard let length = Int(exactly: try decodeUInt32()), length <= remaining else {
+            throw SSHKeyError.invalidKeyData
+        }
+        let end = offset + length
+        if length == 0 { return Data() }
         let slice = data.span.extracting(offset ..< end)
         let result = slice.toData()
         offset = end
         return result
-}
+    }
     
     mutating func decodeString() throws -> String {
         let data = try decodeData()
@@ -99,10 +99,10 @@ struct SSHDecoder {
     }
     
     mutating func decodeBytes(count: Int) throws -> [UInt8] {
-        let end = offset + count
-        guard end <= data.count else {
+        guard count >= 0, count <= remaining else {
             throw SSHKeyError.invalidKeyData
         }
+        let end = offset + count
         if count == 0 { return [] }
 
         // Borrow the requested slice as a Span and materialize as an Array.
