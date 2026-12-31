@@ -166,8 +166,8 @@ enum IntegrationTestSupporter {
     ///
     /// Strategy:
     /// 1. `SWIFTKEYGEN_BIN` environment variable (if set)
-    /// 2. `.build/debug/swiftkeygen` under the package root
-    /// 3. `.build/release/swiftkeygen` under the package root
+    /// 2. The SwiftPM executable matching this test build's configuration
+    /// 3. The other configuration, if only that executable was built
     /// 4. First match of `.build/*/swiftkeygen`
     static func resolveSwiftKeygenURL() -> URL? {
         let env = ProcessInfo.processInfo.environment
@@ -178,11 +178,15 @@ enum IntegrationTestSupporter {
         guard let root = findPackageRoot(startingAt: URL(fileURLWithPath: #filePath)) else { return nil }
         let fm = FileManager.default
 
-        let candidates = [
-            root.appendingPathComponent(".build/debug/swiftkeygen"),
-            root.appendingPathComponent(".build/release/swiftkeygen")
-        ]
-        for url in candidates where fm.isExecutableFile(atPath: url.path) { return url }
+        #if DEBUG
+        let configurations = ["debug", "release"]
+        #else
+        let configurations = ["release", "debug"]
+        #endif
+        for configuration in configurations {
+            let url = root.appendingPathComponent(".build/\(configuration)/swiftkeygen")
+            if fm.isExecutableFile(atPath: url.path) { return url }
+        }
 
         // Fallback: scan .build/*/swiftkeygen
         let buildDir = root.appendingPathComponent(".build")

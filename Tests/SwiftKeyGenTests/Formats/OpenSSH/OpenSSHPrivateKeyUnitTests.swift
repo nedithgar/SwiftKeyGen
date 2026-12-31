@@ -412,6 +412,39 @@ struct OpenSSHPrivateKeyUnitTests {
         #expect(try key.verify(signature: sig, for: message))
     }
 
+    @Test("RSA import checks both the public header and the stored CRT coefficient", .tags(.rsa))
+    func inconsistentRSAKey() throws {
+        let key = try RSAKeyGenerator.generate(bits: 1024)
+        let encoded = try OpenSSHPrivateKey.serialize(key: key)
+        let payload = base64Payload(from: String(decoding: encoded, as: UTF8.self))
+        var header = SSHDecoder(data: payload.dropFirst(authMagic.utf8.count))
+        _ = try header.decodeString() // cipher
+        _ = try header.decodeString() // KDF
+        _ = try header.decodeData()   // KDF parameters
+        _ = try header.decodeUInt32() // key count
+        _ = try header.decodeData()   // public key
+        let publicKeyEnd = payload.count - header.remaining
+        var body = SSHDecoder(data: try header.decodeData())
+        _ = try body.decodeUInt32()
+        _ = try body.decodeUInt32()
+        #expect(try body.decodeString() == "ssh-rsa")
+        for _ in 0..<4 { _ = try body.decodeData() } // n, e, d, iqmp
+        let coefficientEnd = payload.count - body.remaining
+
+        for end in [publicKeyEnd, coefficientEnd] {
+            var changed = payload
+            changed[end - 1] ^= 1
+            let pem = """
+            -----BEGIN OPENSSH PRIVATE KEY-----
+            \(changed.base64EncodedString())
+            -----END OPENSSH PRIVATE KEY-----
+            """
+            #expect(throws: SSHKeyError.invalidKeyData) {
+                _ = try OpenSSHPrivateKey.parse(data: Data(pem.utf8))
+            }
+        }
+    }
+
     @Test("RSA key round-trip with signing verification", .tags(.rsa))
     func testRSARoundTrip() throws {
         let key = try SwiftKeyGen.generateKey(type: .rsa, bits: 2048, comment: "test@example.com") as! RSAKey

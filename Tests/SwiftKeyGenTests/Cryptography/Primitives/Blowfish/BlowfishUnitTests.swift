@@ -125,6 +125,23 @@ struct BlowfishUnitTests {
     }
     
     // MARK: - Encryption Tests
+
+    // Eric Young's 16-round vectors at https://www.schneier.com/wp-content/uploads/2015/12/vectors-2.txt
+    private static let vectors: [(String, [UInt32], [UInt32])] = [
+        ("0000000000000000", [0, 0], [0x4ef99745, 0x6198dd78]),
+        ("fedcba9876543210", [0x01234567, 0x89abcdef], [0x0aceab0f, 0xc6a0a28d])
+    ]
+
+    @Test("Blowfish matches reference ciphertexts", arguments: vectors)
+    func referenceCiphertexts(keyHex: String, plaintext: [UInt32], ciphertext: [UInt32]) throws {
+        var context = BlowfishContext()
+        context.initializeState()
+        let key = try #require(Data(hexString: keyHex))
+        context.expandKey(key: key.span)
+        var block = plaintext
+        context.encrypt(data: &block, blocks: 1)
+        #expect(block == ciphertext)
+    }
     
     @Test("Blowfish encrypts single block")
     func testSingleBlockEncryption() throws {

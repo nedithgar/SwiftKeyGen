@@ -1,0 +1,5 @@
+// Pass this file to xcodebuild with -xcconfig so it also reaches package targets.
+// Leave the application, its tests and unrelated dependencies at their own settings.
+SWIFTKEYGEN_OPTIMIZATION_SwiftKeyGen = -O
+SWIFTKEYGEN_OPTIMIZATION_BigInt = -O
+SWIFT_OPTIMIZATION_LEVEL[config=Debug] = $(SWIFTKEYGEN_OPTIMIZATION_$(PRODUCT_MODULE_NAME):default=$(inherited))

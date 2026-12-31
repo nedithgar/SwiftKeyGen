@@ -3,6 +3,34 @@ import Crypto
 import BigInt
 
 extension Insecure.RSA.PrivateKey {
+    /// Imports the two-prime PKCS#1 representation shared by PEM and Security.framework.
+    init(pkcs1DERRepresentation der: Data) throws {
+        var parser = ASN1Parser(data: der)
+        guard der.first == 0x30 else { throw SSHKeyError.invalidKeyData }
+        parser.offset = 1
+        let length = try parser.parseLength()
+        guard length == der.count - parser.offset, try parser.parseInteger() == Data([0]) else {
+            throw SSHKeyError.invalidKeyData
+        }
+
+        func readComponent() throws -> BigUInt {
+            guard let bytes = try parser.parseInteger() else { throw SSHKeyError.invalidKeyData }
+            return try Self.decodeComponent(bytes)
+        }
+
+        let n = try readComponent()
+        let e = try readComponent()
+        let d = try readComponent()
+        let p = try readComponent()
+        let q = try readComponent()
+        let encodedDP = try readComponent()
+        let encodedDQ = try readComponent()
+        let coefficient = try readComponent()
+        guard !parser.hasMoreData else { throw SSHKeyError.invalidKeyData }
+        try self.init(validatingModulus: n, publicExponent: e, privateExponent: d, p: p, q: q, coefficient: coefficient)
+        guard dP == encodedDP, dQ == encodedDQ else { throw SSHKeyError.invalidKeyData }
+    }
+
     /// Generate PKCS#1 DER encoding for RSA private key
     /// RSAPrivateKey ::= SEQUENCE {
     ///   version           Version,
@@ -158,21 +186,15 @@ private struct DEREncoder {
     }
     
     mutating func encodeInteger(_ value: BigUInt) {
-        var bytes = value.bytes
-        
-        // Add leading zero if high bit is set (to keep it positive)
-        if !bytes.isEmpty && bytes[0] & 0x80 != 0 {
-            bytes.insert(0, at: 0)
-        }
-        
-        // Remove leading zeros except if the next byte has high bit set
-        while bytes.count > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
-            bytes.removeFirst()
-        }
-        
+        // BigUInt serializes the unsigned magnitude. DER needs a signed INTEGER
+        // and encodes zero as a single zero byte.
+        var bytes = value.serialize()
+        defer { bytes.resetBytes(in: bytes.indices) }
+        let needsZero = bytes.first.map { $0 >= 0x80 } ?? true
         data.append(Tag.integer.rawValue)
-        encodeLength(bytes.count)
-        data.append(contentsOf: bytes)
+        encodeLength(bytes.count + (needsZero ? 1 : 0))
+        if needsZero { data.append(0) }
+        data.append(bytes)
     }
     
     mutating func encodeNull() {
@@ -229,30 +251,11 @@ private struct DEREncoder {
     
     mutating func encodeSequence(_ closure: (inout DEREncoder) throws -> Void) rethrows {
         var sequenceEncoder = DEREncoder()
+        defer { sequenceEncoder.data.resetBytes(in: sequenceEncoder.data.indices) }
         try closure(&sequenceEncoder)
         
         data.append(Tag.sequence.rawValue)
         encodeLength(sequenceEncoder.data.count)
         data.append(sequenceEncoder.data)
-    }
-}
-
-// Helper extension to get bytes from BigUInt
-extension BigUInt {
-    var bytes: [UInt8] {
-        // Convert BigUInt to bytes (big-endian)
-        var result: [UInt8] = []
-        var value = self
-        
-        if value == 0 {
-            return [0]
-        }
-        
-        while value > 0 {
-            result.insert(UInt8(value & 0xFF), at: 0)
-            value >>= 8
-        }
-        
-        return result
     }
 }

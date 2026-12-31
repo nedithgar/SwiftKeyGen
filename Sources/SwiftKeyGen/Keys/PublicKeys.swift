@@ -108,11 +108,16 @@ public struct RSAPublicKey: SSHPublicKey {
     public var comment: String?
     
     private let publicKey: Insecure.RSA.PublicKey
+
+    var bitSize: Int { publicKey.bitSize }
     
     /// Initialize from big‑endian modulus (`n`) and exponent (`e`).
     public init(modulus: Data, exponent: Data, comment: String? = nil) throws {
-        // Create Insecure.RSA.PublicKey from modulus and exponent
-        self.publicKey = try Insecure.RSA.PublicKey(modulus: modulus, exponent: exponent)
+        try self.init(publicKey: Insecure.RSA.PublicKey(modulus: modulus, exponent: exponent), comment: comment)
+    }
+
+    fileprivate init(publicKey: Insecure.RSA.PublicKey, comment: String?) {
+        self.publicKey = publicKey
         self.comment = comment
     }
     
@@ -189,22 +194,11 @@ public struct RSAPublicKey: SSHPublicKey {
     
     /// Verify an SSH‑formatted RSA signature for `data`.
     public func verify(signature: Data, for data: Data) throws -> Bool {
-        // Parse SSH signature format
         var decoder = SSHDecoder(data: signature)
-        let signatureType = try decoder.decodeString()
+        let hash = try Insecure.RSA.HashAlgorithm(sshSignatureAlgorithm: decoder.decodeString())
         let signatureBlob = try decoder.decodeData()
-        
-        // Verify based on signature type
-        switch signatureType {
-        case "ssh-rsa":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha1)
-        case "rsa-sha2-256":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha256)
-        case "rsa-sha2-512":
-            return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: .sha512)
-        default:
-            throw SSHKeyError.unsupportedSignatureAlgorithm
-        }
+        guard !decoder.hasMoreData else { return false }
+        return try Insecure.RSA.verify(signatureBlob, for: data, with: publicKey, hashAlgorithm: hash)
     }
 }
 
@@ -396,18 +390,7 @@ extension SSHKey {
             )
             
         case let rsaKey as RSAKey:
-            // Extract modulus and exponent from public key data
-            let publicData = rsaKey.publicKeyData()
-            var decoder = SSHDecoder(data: publicData)
-            _ = try! decoder.decodeString() // Skip type
-            let e = try! decoder.decodeData()
-            let n = try! decoder.decodeData()
-            
-            return try! RSAPublicKey(
-                modulus: n,
-                exponent: e,
-                comment: rsaKey.comment
-            )
+            return RSAPublicKey(publicKey: rsaKey.privateKey.publicKey, comment: rsaKey.comment)
             
         case let ecdsaKey as ECDSAKey:
             // Extract curve and point from public key data

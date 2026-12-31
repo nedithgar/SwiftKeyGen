@@ -6,23 +6,15 @@ import Foundation
 struct BlowfishContext {
     /// Number of Feistel rounds in Blowfish (fixed at 16)
     private static let roundCount = 16
-    private typealias SBox = InlineArray<256, UInt32>
-    private typealias SBoxes = InlineArray<4, SBox>
-    private typealias PArray = InlineArray<18, UInt32>
-    
-    private var S: SBoxes
-    private var P: PArray
-    
-    init() {
-        // Initialize with zeros, will be populated by `initializeState()`
-        self.S = SBoxes(repeating: SBox(repeating: 0))
-        self.P = PArray(repeating: 0)
-    }
+    // Keep the four 256-word boxes contiguous. Nested InlineArray subscripts
+    // can copy the entire 4 KiB table on each read in the round function.
+    private var sBoxes = InlineArray<1024, UInt32>(repeating: 0)
+    private var pArray = InlineArray<18, UInt32>(repeating: 0)
     
     /// Initialize with Pi digits
     mutating func initializeState() {
         // P-box initialization with Pi
-        P = [
+        pArray = [
             0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344,
             0xa4093822, 0x299f31d0, 0x082efa98, 0xec4e6c89,
             0x452821e6, 0x38d01377, 0xbe5466cf, 0x34e90c6c,
@@ -31,7 +23,8 @@ struct BlowfishContext {
         ]
         
         // S-box initialization with Pi
-        S[0] = [
+        sBoxes = [
+            // S-box 0
             0xd1310ba6, 0x98dfb5ac, 0x2ffd72db, 0xd01adfb7,
             0xb8e1afed, 0x6a267e96, 0xba7c9045, 0xf12c7f99,
             0x24a19947, 0xb3916cf7, 0x0801f2e2, 0x858efc16,
@@ -95,10 +88,8 @@ struct BlowfishContext {
             0xd60f573f, 0xbc9bc6e4, 0x2b60a476, 0x81e67400,
             0x08ba6fb5, 0x571be91f, 0xf296ec6b, 0x2a0dd915,
             0xb6636521, 0xe7b9f9b6, 0xff34052e, 0xc5855664,
-            0x53b02d5d, 0xa99f8fa1, 0x08ba4799, 0x6e85076a
-        ]
-        
-        S[1] = [
+            0x53b02d5d, 0xa99f8fa1, 0x08ba4799, 0x6e85076a,
+            // S-box 1
             0x4b7a70e9, 0xb5b32944, 0xdb75092e, 0xc4192623,
             0xad6ea6b0, 0x49a7df7d, 0x9cee60b8, 0x8fedb266,
             0xecaa8c71, 0x699a17ff, 0x5664526c, 0xc2b19ee1,
@@ -162,10 +153,8 @@ struct BlowfishContext {
             0x9e447a2e, 0xc3453484, 0xfdd56705, 0x0e1e9ec9,
             0xdb73dbd3, 0x105588cd, 0x675fda79, 0xe3674340,
             0xc5c43465, 0x713e38d8, 0x3d28f89e, 0xf16dff20,
-            0x153e21e7, 0x8fb03d4a, 0xe6e39f2b, 0xdb83adf7
-        ]
-        
-        S[2] = [
+            0x153e21e7, 0x8fb03d4a, 0xe6e39f2b, 0xdb83adf7,
+            // S-box 2
             0xe93d5a68, 0x948140f7, 0xf64c261c, 0x94692934,
             0x411520f7, 0x7602d4f7, 0xbcf46b2e, 0xd4a20068,
             0xd4082471, 0x3320f46a, 0x43b7d4b7, 0x500061af,
@@ -229,10 +218,8 @@ struct BlowfishContext {
             0xed545578, 0x08fca5b5, 0xd83d7cd3, 0x4dad0fc4,
             0x1e50ef5e, 0xb161e6f8, 0xa28514d9, 0x6c51133c,
             0x6fd5c7e7, 0x56e14ec4, 0x362abfce, 0xddc6c837,
-            0xd79a3234, 0x92638212, 0x670efa8e, 0x406000e0
-        ]
-        
-        S[3] = [
+            0xd79a3234, 0x92638212, 0x670efa8e, 0x406000e0,
+            // S-box 3
             0x3a39ce37, 0xd3faf5cf, 0xabc27737, 0x5ac52d1b,
             0x5cb0679e, 0x4fa33742, 0xd3822740, 0x99bc9bbe,
             0xd5118e9d, 0xbf0f7315, 0xd62d1c7e, 0xc700c47b,
@@ -301,100 +288,93 @@ struct BlowfishContext {
     }
     
     /// Feistel network function
-    private func f(_ x: UInt32) -> UInt32 {
-        let a = S[0][Int((x >> 24) & 0xFF)]
-        let b = S[1][Int((x >> 16) & 0xFF)]
-        let c = S[2][Int((x >> 8) & 0xFF)]
-        let d = S[3][Int(x & 0xFF)]
+    private static func roundFunction(_ x: UInt32, boxes: Span<UInt32>) -> UInt32 {
+        let bits = Int(truncatingIfNeeded: x)
+        let a = boxes[(bits >> 24) & 0xff]
+        let b = boxes[256 + ((bits >> 16) & 0xff)]
+        let c = boxes[512 + ((bits >> 8) & 0xff)]
+        let d = boxes[768 + (bits & 0xff)]
         return ((a &+ b) ^ c) &+ d
     }
     
     /// Encrypts two 32-bit words
-    private mutating func encipher(_ xl: inout UInt32, _ xr: inout UInt32) {
-        var Xl = xl
-        var Xr = xr
-        
-        Xl ^= P[0]
-        
-        // 16 rounds
-        for i in stride(from: 1, to: 17, by: 2) {
-            Xr ^= f(Xl) ^ P[i]
-            Xl ^= f(Xr) ^ P[i + 1]
+    private static func encipher(
+        _ left: inout UInt32, _ right: inout UInt32,
+        keys: Span<UInt32>, boxes: Span<UInt32>
+    ) {
+        var x = left ^ keys[0]
+        var y = right
+        var i = 1
+        while i <= Self.roundCount {
+            y ^= Self.roundFunction(x, boxes: boxes) ^ keys[i]
+            x ^= Self.roundFunction(y, boxes: boxes) ^ keys[i + 1]
+            i += 2
         }
-        
-        xl = Xr ^ P[17]
-        xr = Xl
+        left = y ^ keys[17]
+        right = x
     }
         
     /// Expand state with key only
     mutating func expandKey(key: Span<UInt8>) {
-        var j = 0
-        
-        // XOR key with P array
-        for i in 0..<(Self.roundCount + 2) {
-            P[i] ^= key.readUInt32Cyclic(offset: &j)
-        }
-        
-        // Encrypt zero blocks to update P and S arrays
-        var datal: UInt32 = 0
-        var datar: UInt32 = 0
-        
-        for i in stride(from: 0, to: Self.roundCount + 2, by: 2) {
-            encipher(&datal, &datar)
-            P[i] = datal
-            P[i + 1] = datar
-        }
-        
-        for i in 0..<4 {
-            for k in stride(from: 0, to: 256, by: 2) {
-                encipher(&datal, &datar)
-                S[i][k] = datal
-                S[i][k + 1] = datar
-            }
-        }
+        expandSaltAndKey(salt: Span(), key: key)
     }
     
     /// Expand state with salt and key
     mutating func expandSaltAndKey(salt: Span<UInt8>, key: Span<UInt8>) {
-        var j = 0
-        
-        // XOR key with P array
-        for i in 0..<(Self.roundCount + 2) {
-            P[i] ^= key.readUInt32Cyclic(offset: &j)
+        // Swift 6.2 ties each mutable span to its enclosing inout access.
+        // Borrow the stored properties separately so neither span borrows all of self.
+        Self.expand(salt: salt, key: key, pArray: &pArray, sBoxes: &sBoxes)
+    }
+
+    private static func expand(
+        salt: Span<UInt8>, key: Span<UInt8>,
+        pArray: inout InlineArray<18, UInt32>, sBoxes: inout InlineArray<1024, UInt32>
+    ) {
+        // Borrow both tables once. Each block reads the previous block's updates.
+        var keys = pArray.mutableSpan
+        var boxes = sBoxes.mutableSpan
+        var keyOffset = 0
+        for i in 0..<keys.count {
+            keys[i] ^= key.readUInt32Cyclic(offset: &keyOffset)
         }
-        
-        // Encrypt salt blocks to update P and S arrays
-        j = 0
-        var datal: UInt32 = 0
-        var datar: UInt32 = 0
-        
-        for i in stride(from: 0, to: Self.roundCount + 2, by: 2) {
-            datal ^= salt.readUInt32Cyclic(offset: &j)
-            datar ^= salt.readUInt32Cyclic(offset: &j)
-            encipher(&datal, &datar)
-            P[i] = datal
-            P[i + 1] = datar
-        }
-        
-        for i in 0..<4 {
-            for k in stride(from: 0, to: 256, by: 2) {
-                datal ^= salt.readUInt32Cyclic(offset: &j)
-                datar ^= salt.readUInt32Cyclic(offset: &j)
-                encipher(&datal, &datar)
-                S[i][k] = datal
-                S[i][k + 1] = datar
+
+        var offset = 0
+        var left: UInt32 = 0
+        var right: UInt32 = 0
+        var i = 0
+        while i < keys.count {
+            if !salt.isEmpty {
+                left ^= salt.readUInt32Cyclic(offset: &offset)
+                right ^= salt.readUInt32Cyclic(offset: &offset)
             }
+            Self.encipher(&left, &right, keys: keys.span, boxes: boxes.span)
+            keys[i] = left
+            keys[i + 1] = right
+            i += 2
+        }
+        i = 0
+        while i < boxes.count {
+            if !salt.isEmpty {
+                left ^= salt.readUInt32Cyclic(offset: &offset)
+                right ^= salt.readUInt32Cyclic(offset: &offset)
+            }
+            Self.encipher(&left, &right, keys: keys.span, boxes: boxes.span)
+            boxes[i] = left
+            boxes[i + 1] = right
+            i += 2
         }
     }
     
     /// Encrypts data blocks
-    mutating func encrypt(data: inout [UInt32], blocks: Int) {
+    func encrypt(data: inout [UInt32], blocks: Int) {
+        let keys = pArray.span
+        let boxes = sBoxes.span
         for i in 0..<blocks {
-            var xl = data[i * 2]
-            var xr = data[i * 2 + 1]
-            encipher(&xl, &xr)
-            data[i * 2] = xl
-            data[i * 2 + 1] = xr
+            var left = data[i * 2]
+            var right = data[i * 2 + 1]
+            Self.encipher(&left, &right, keys: keys, boxes: boxes)
+            data[i * 2] = left
+            data[i * 2 + 1] = right
         }
     }
 }

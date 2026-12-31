@@ -5,7 +5,8 @@ struct ASN1Parser {
     var offset = 0
     
     init(data: Data) {
-        self.data = data
+        // All offsets in this parser are relative to the start of this DER value.
+        self.data = data.startIndex == 0 ? data : Data(data)
     }
     
     // Check if there's more data to parse
@@ -43,7 +44,8 @@ struct ASN1Parser {
         let algIdLength = try parseLength()
         
         // Skip the algorithm identifier content
-        offset += Int(algIdLength)
+        guard algIdLength <= data.count - offset else { throw SSHKeyError.invalidKeyData }
+        offset += algIdLength
         
         // Parse BIT STRING
         guard offset < data.count, data[offset] == 0x03 else {
@@ -84,7 +86,8 @@ struct ASN1Parser {
         }
         offset += 1
         let length = try parseLength()
-        offset += Int(length)
+        guard length <= data.count - offset else { throw SSHKeyError.invalidKeyData }
+        offset += length
     }
     
     
@@ -96,23 +99,24 @@ struct ASN1Parser {
         let firstByte = data[offset]
         offset += 1
         
-        if firstByte & 0x80 == 0 {
-            // Short form
-            return Int(firstByte)
-        } else {
-            // Long form
-            let numBytes = Int(firstByte & 0x7F)
-            guard offset + numBytes <= data.count else {
-                throw SSHKeyError.invalidKeyData
-            }
-            
-            var length = 0
-            for _ in 0..<numBytes {
-                length = (length << 8) | Int(data[offset])
-                offset += 1
-            }
-            return length
+        if firstByte < 0x80 { return Int(firstByte) }
+
+        // DER permits only the shortest definite length. Accumulate in UInt
+        // and check that computing the end offset will fit even on 32-bit hosts.
+        let count = Int(firstByte & 0x7f)
+        guard count > 0, count <= MemoryLayout<UInt>.size,
+              count <= data.count - offset, data[offset] != 0 else {
+            throw SSHKeyError.invalidKeyData
         }
+        var length: UInt = 0
+        for _ in 0..<count {
+            length = (length << 8) | UInt(data[offset])
+            offset += 1
+        }
+        guard length >= 128, length <= UInt(Int.max - offset) else {
+            throw SSHKeyError.invalidKeyData
+        }
+        return Int(length)
     }
     
     // MARK: - Additional Parsing Methods for PEM Support
@@ -141,12 +145,12 @@ struct ASN1Parser {
         offset += 1
         
         let length = try parseLength()
-        guard offset + Int(length) <= data.count else {
+        guard length <= data.count - offset else {
             throw SSHKeyError.invalidKeyData
         }
-        
-        let integerData = data.subdata(in: offset..<offset+Int(length))
-        offset += Int(length)
+
+        let integerData = data.subdata(in: offset..<(offset + length))
+        offset += length
         
         return integerData
     }
@@ -175,14 +179,11 @@ struct ASN1Parser {
         offset += 1
         
         let length = try parseLength()
-        guard offset + Int(length) <= data.count else {
+        guard length >= 1, length <= data.count - offset else {
             throw SSHKeyError.invalidKeyData
         }
         
         // Skip the padding byte
-        guard offset < data.count else {
-            throw SSHKeyError.invalidKeyData
-        }
         offset += 1
         
         // Return the actual bit string data (minus the padding byte)

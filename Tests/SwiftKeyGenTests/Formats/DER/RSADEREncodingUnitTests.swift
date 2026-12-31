@@ -44,6 +44,58 @@ struct RSADEREncodingUnitTests {
 
     // Tests ------------------------------------------------------------------
 
+    @Test("RSA import validates all components in a two-prime PKCS#1 key")
+    func validatePrivateKeyComponents() throws {
+        // Small, fixed RSA example. This test checks the codec only.
+        let components = [3233, 17, 2753, 61, 53, 53, 49, 38]
+        func der(_ values: [Int]) throws -> Data {
+            let key = Insecure.RSA.PrivateKey(
+                n: BigUInt(values[0]), e: BigUInt(values[1]), d: BigUInt(values[2]),
+                p: BigUInt(values[3]), q: BigUInt(values[4]), dP: BigUInt(values[5]),
+                dQ: BigUInt(values[6]), qInv: BigUInt(values[7])
+            )
+            return try key.pkcs1DERRepresentation()
+        }
+        let encoded = try der(components)
+        let decoded = try Insecure.RSA.PrivateKey(pkcs1DERRepresentation: encoded)
+        #expect(try decoded.pkcs1DERRepresentation() == encoded)
+        for index in components.indices {
+            var altered = components
+            altered[index] += 2
+            let invalid = try der(altered)
+            #expect(throws: SSHKeyError.invalidKeyData, "component \(index)") {
+                try Insecure.RSA.PrivateKey(pkcs1DERRepresentation: invalid)
+            }
+        }
+        var redundantZero = encoded
+        redundantZero[1] += 1
+        redundantZero[6] += 1
+        redundantZero.insert(0, at: 7)
+        #expect(throws: SSHKeyError.invalidKeyData) {
+            try Insecure.RSA.PrivateKey(pkcs1DERRepresentation: redundantZero)
+        }
+    }
+
+    @Test("PKCS#1 private key rejects a malformed sequence or unsupported version")
+    func invalidPrivateKeyDER() throws {
+        let (key, _) = try Insecure.RSA.generateKeyPair(bitSize: 1024)
+        let der = try key.pkcs1DERRepresentation()
+        var parser = ASN1Parser(data: der)
+        parser.offset = 1
+        _ = try parser.parseLength()
+        var unsupportedVersion = der
+        unsupportedVersion[parser.offset + 2] = 1
+        _ = try parser.parseInteger()
+        let modulus = try #require(try parser.parseInteger())
+        var negativeModulus = der
+        negativeModulus[parser.offset - modulus.count] = 0xff
+        for malformed in [Data(), Data(der.dropLast()), der + Data([0]), unsupportedVersion, negativeModulus] {
+            #expect(throws: SSHKeyError.invalidKeyData) {
+                _ = try Insecure.RSA.PrivateKey(pkcs1DERRepresentation: malformed)
+            }
+        }
+    }
+
     @Test("PKCS#1 Private Key DER Structure")
     func testPrivateKeyPKCS1DERStructure() throws {
         let (priv, _) = try Insecure.RSA.generateKeyPair(bitSize: 512)

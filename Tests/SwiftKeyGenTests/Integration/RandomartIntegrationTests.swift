@@ -38,6 +38,22 @@ struct RandomartIntegrationTests {
         }
     }
     
+    @Test("CLI randomart shows the generated RSA modulus size", .tags(.rsa))
+    func generatedRSAKeySize() throws {
+        try IntegrationTestSupporter.withTemporaryDirectory { directory in
+            let path = directory.appendingPathComponent("id_rsa").path
+            let generated = try IntegrationTestSupporter.runSwiftKeygen(["generate", "-t", "rsa", "-f", path])
+            try #require(generated.succeeded)
+            let reference = try IntegrationTestSupporter.runSSHKeygen(["-l", "-v", "-f", path])
+            try #require(reference.succeeded)
+            let art = try #require(extractRandomart(from: reference.stdout))
+            #expect(art.contains("[RSA 3072]"))
+            #expect(extractRandomart(from: generated.stdout) == art)
+            let key = try KeyManager.readPrivateKey(from: path, passphrase: nil)
+            #expect(RandomArt.generate(for: key.publicOnlyKey()) == art)
+        }
+    }
+
     @Test("Randomart matches ssh-keygen (RSA)", .tags(.rsa))
     func testRandomartMatchesRSA() throws {
         try IntegrationTestSupporter.withTemporaryDirectory { tempDir in

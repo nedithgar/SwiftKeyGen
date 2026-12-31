@@ -5,7 +5,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20macOS%20%7C%20tvOS%20%7C%20watchOS%20%7C%20macCatalyst%20%7C%20visionOS-blue)](Package.swift)
 [![Linux](https://img.shields.io/badge/Linux-experimental-lightgrey?logo=linux&logoColor=black)](#platform-support)
 
-A pure Swift implementation of SSH key generation, compatible with OpenSSH formats. SwiftKeyGen provides a modern, type-safe API for generating and managing SSH keys across Apple platforms, with experimental Linux support.
+SwiftKeyGen provides a Swift API for generating and managing OpenSSH-compatible keys across Apple platforms, with experimental Linux support.
 
 > [!WARNING]
 > **Experimental software.** This project is provided for **evaluation and research** only and is **not** intended for production use.  
@@ -52,7 +52,7 @@ Add SwiftKeyGen to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/nedithgar/SwiftKeyGen.git", from: "0.1.10")
+    .package(url: "https://github.com/nedithgar/SwiftKeyGen.git", from: "0.3.0")
 ]
 ```
 
@@ -195,7 +195,23 @@ let isValid = KeyManager.verifyPassphrase(
 - Wide compatibility
 - Supported sizes: Any size from 1024 to 16384 bits (must be multiple of 8)
 - Default: 3072 bits (following OpenSSH 9.0+)
-- Pure Swift big-integer implementation (generation). Signing/verification compatible with OpenSSH
+- On Apple platforms, generation, signing, and verification use Security.framework through 8192 bits in both Debug and Release. Generated keys are exportable for SSH use and are never automatically saved to the Keychain.
+- Sizes from 8200 through 16384 bits on Apple platforms and all supported sizes on platforms without Security.framework use Swift and BigInt. The Swift implementation searches for two primes in parallel and uses Montgomery exponentiation.
+- Backend selection happens before each operation. A native error or an invalid signature never triggers a retry in Swift.
+
+#### Testing RSA performance
+
+Xcode's normal Test action (⌘U) uses the same backend selection as the app. No build settings or binary dependencies are required. OpenSSH passphrase protection still runs bcrypt_pbkdf in Swift for every key type, with the requested number of rounds.
+
+To benchmark the two implementations directly on macOS, run the comparison alone in Release.
+
+```bash
+SWIFTKEYGEN_RSA_SAMPLES=31 swift test -c release --filter RSAPerformanceIntegrationTests
+```
+
+The benchmark alternates backends after a warm-up and prints CSV timings for 2048, 3072, and 4096 bits. It includes the native backend's key export and import costs. It excludes OpenSSH serialization, passphrase protection, and disk I/O. Compare medians across many keys because prime search times vary.
+
+For optional profiling with `xcodebuild test`, [OptimizedCryptoDebug.xcconfig](Configurations/OptimizedCryptoDebug.xcconfig) compiles only SwiftKeyGen and BigInt with `-O` in Debug. [OptimizedAppTests.xcconfig](Configurations/OptimizedAppTests.xcconfig) also disables coverage counters for those two modules. Both retain the `DEBUG` condition but disable Swift `assert` checks in the optimized modules. These overrides apply only when supplied with `-xcconfig`.
 
 ### ECDSA
 - Good performance
@@ -207,7 +223,7 @@ let isValid = KeyManager.verifyPassphrase(
 - Private keys are written with `0600` permissions (owner read/write only)
 - Public keys are written with `0644` permissions (owner write, all read)
 - Uses secure random number generation
-- Memory is properly managed by Swift's ARC
+- RSA private components are accessible in memory for serialization. The experimental Swift backend uses variable-time BigInt operations and has not been independently audited. Its signing and decryption operations use fresh blinding factors and check the result with the public key. Raw RSA helpers bypass these protections.
 
 ## Platform Support
 
